@@ -10,7 +10,7 @@ const crypto = require('crypto');
 class Store {
   constructor(file) {
     this.file = file;
-    this.state = { uploads: {}, revocations: {}, knownCerts: {}, serverSecret: null };
+    this.state = { uploads: {}, revocations: {}, knownCerts: {}, serverSecret: null, reconciliations: {} };
     this._load();
   }
 
@@ -114,6 +114,53 @@ class Store {
     this.save();
   }
 
+  // 读取接收端状态供对账使用。读取失败必须抛错，由调用方标为“未核完”，
+  // 不能像 _load 那样静默从空状态开始。
+  readForReconcile() {
+    let raw;
+    try {
+      raw = fs.readFileSync(this.file, 'utf8');
+    } catch (err) {
+      throw new Error(`接收端状态读取失败（${this.file}）：${err.code === 'ENOENT' ? '文件不存在' : err.message}`);
+    }
+    let parsed;
+    try {
+      parsed = JSON.parse(raw);
+    } catch (err) {
+      throw new Error(`接收端状态读取失败（${this.file}）：JSON 无效（${err.message}）`);
+    }
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      throw new Error(`接收端状态读取失败（${this.file}）：顶层不是对象`);
+    }
+    if (!parsed.uploads || typeof parsed.uploads !== 'object' || Array.isArray(parsed.uploads)) {
+      throw new Error(`接收端状态读取失败（${this.file}）：缺少 uploads 对象`);
+    }
+    return { uploads: parsed.uploads, knownCerts: parsed.knownCerts || {} };
+  }
+
+  // ---- 对账记录（只保留最近 N 次）----
+  recordReconciliation(result, limit = 20) {
+    const rec = {
+      id: crypto.randomUUID(),
+      createdAt: new Date().toISOString(),
+      result,
+    };
+    this.state.reconciliations = this.state.reconciliations || {};
+    this.state.reconciliations[rec.id] = rec;
+    const all = Object.values(this.state.reconciliations).sort((a, b) =>
+      b.createdAt.localeCompare(a.createdAt)
+    );
+    for (const old of all.slice(limit)) delete this.state.reconciliations[old.id];
+    this.save();
+    return rec;
+  }
+
+  reconciliations(limit = 20) {
+    return Object.values(this.state.reconciliations || {})
+      .sort((a, b) => b.createdAt.localeCompare(a.createdAt))
+      .slice(0, limit);
+  }
+
   publicState() {
     const rev = this.state.revocations;
     return {
@@ -124,6 +171,7 @@ class Store {
       revocations: this.revocations(),
       pendingUploads: this.pendingUploads(),
       recentUploads: this.recentUploads(20),
+      reconciliations: this.reconciliations(10),
     };
   }
 }

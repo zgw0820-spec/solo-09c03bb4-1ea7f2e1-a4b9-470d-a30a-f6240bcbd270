@@ -15,7 +15,7 @@ function renderPage() {
   header { background: #1f3a5f; color: #fff; padding: 14px 24px; }
   header h1 { font-size: 18px; margin: 0; }
   header .sub { font-size: 12px; opacity: .8; margin-top: 4px; }
-  main { max-width: 1080px; margin: 20px auto; padding: 0 16px; }
+  main { max-width: 1180px; margin: 20px auto; padding: 0 16px; }
   section { background: #fff; border: 1px solid #e2e8f0; border-radius: 8px; padding: 16px 20px; margin-bottom: 16px; }
   h2 { font-size: 15px; margin: 0 0 12px; }
   table { width: 100%; border-collapse: collapse; font-size: 13px; }
@@ -26,16 +26,24 @@ function renderPage() {
   .tag.ok { background: #dcfce7; color: #166534; }
   .tag.bad { background: #fee2e2; color: #991b1b; }
   .tag.warn { background: #fef9c3; color: #854d0e; }
+  .tag.info { background: #e0f2fe; color: #075985; }
   button { background: #b91c1c; color: #fff; border: 0; border-radius: 6px; padding: 5px 12px; font-size: 13px; cursor: pointer; }
   button:hover { background: #991b1b; }
   button:disabled { background: #cbd5e1; cursor: default; }
-  input { padding: 6px 8px; border: 1px solid #cbd5e1; border-radius: 6px; font-size: 13px; }
+  button.blue { background: #1d4ed8; }
+  button.blue:hover { background: #1e40af; }
+  input, select { padding: 6px 8px; border: 1px solid #cbd5e1; border-radius: 6px; font-size: 13px; background: #fff; }
   .row { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
   .empty { color: #94a3b8; font-size: 13px; padding: 6px 0; }
-  #toast { position: fixed; top: 14px; right: 14px; padding: 10px 14px; border-radius: 8px; font-size: 13px; display: none; box-shadow: 0 4px 14px rgba(0,0,0,.15); }
+  #toast { position: fixed; top: 14px; right: 14px; padding: 10px 14px; border-radius: 8px; font-size: 13px; display: none; box-shadow: 0 4px 14px rgba(0,0,0,.15); z-index: 10; }
   #toast.ok { background: #166534; color: #fff; }
   #toast.err { background: #991b1b; color: #fff; }
   .meta { color: #64748b; font-size: 12px; }
+  .notes { font-size: 12px; color: #475569; line-height: 1.7; margin-top: 8px; }
+  .summary { margin: 10px 0; font-size: 13px; }
+  .summary .bad { color: #991b1b; font-weight: 600; }
+  .summary .ok { color: #166534; font-weight: 600; }
+  .detail { background: #f8fafc; border: 1px dashed #cbd5e1; border-radius: 6px; padding: 10px 12px; margin-top: 10px; font-size: 12px; line-height: 1.6; }
 </style>
 </head>
 <body>
@@ -47,6 +55,22 @@ function renderPage() {
   <section>
     <h2>已知终端证书</h2>
     <div id="certs"></div>
+  </section>
+
+  <section>
+    <h2>回执对账</h2>
+    <div class="row">
+      <select id="reconTarget"><option value="">（暂无终端证书）</option></select>
+      <button class="blue" id="reconBtn" onclick="runReconcile()">开始核对</button>
+      <span class="meta">范围：开始核对时该终端已结束的尝试（done / interrupted）；核对期间新结束的尝试留到下次。</span>
+    </div>
+    <div id="reconResult"></div>
+    <div id="reconHistory"></div>
+    <div class="notes">
+      差异分类：<b>终端未收齐已签发回执</b>（接收端已发回执，终端账本未从查询接口收齐）；
+      <b>接收端查不到终端已收到的回执</b>（终端记为已收到，接收端无对应已签发回执）；
+      <b>两边回执号或摘要不同</b>。任一侧账本读取失败时整体标为「未核完」。
+    </div>
   </section>
 
   <section>
@@ -78,7 +102,21 @@ function renderPage() {
 const $ = (id) => document.getElementById(id);
 const esc = (s) => String(s == null ? '' : s).replace(/[&<>"']/g, (c) => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 const shortFp = (fp) => fp ? esc(fp.split(':').slice(0, 4).join(':')) + '…' : '';
+const short = (s) => s ? esc(String(s).slice(0, 12)) + '…' : '-';
 const fmtT = (t) => t ? new Date(t).toLocaleString('zh-CN', { hour12: false }) : '-';
+
+const KIND_LABELS = {
+  terminal_missing_receipt: '终端未收齐已签发回执',
+  server_missing_receipt: '接收端查不到终端已收到的回执',
+  receipt_mismatch: '两边回执号或摘要不同',
+  terminal_never_accepted: '接收端查不到该上传号',
+  server_not_finalized: '接收端尚未收尾',
+  match: '一致',
+};
+
+const SEV_LABELS = { ok: '一致', error: '差异', info: '提示', attention: '提示' };
+
+let lastReconcile = null;
 
 function toast(msg, ok) {
   const t = $('toast');
@@ -109,6 +147,104 @@ function revokeManual() {
   const fp = $('fp').value.trim().toUpperCase();
   if (!fp) return toast('请填写证书指纹', false);
   revoke(fp, $('reason').value.trim());
+}
+
+async function runReconcile() {
+  const fp = $('reconTarget').value;
+  if (!fp) return toast('请选择一台终端', false);
+  const btn = $('reconBtn');
+  btn.disabled = true;
+  try {
+    const r = await fetch('/api/reconcile', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ fingerprint: fp }),
+    });
+    const j = await r.json().catch(() => ({}));
+    if (!r.ok) { toast('核对失败：' + (j.error || r.status), false); return; }
+    lastReconcile = j;
+    renderReconcile(j);
+    toast('核对完成：差异 ' + j.result.summary.differences + ' 项', j.result.summary.differences === 0);
+    refresh();
+  } catch (e) {
+    toast('核对请求异常：' + e.message, false);
+  } finally {
+    btn.disabled = false;
+  }
+}
+
+function sevTag(sev) {
+  const cls = sev === 'ok' ? 'ok' : sev === 'error' ? 'bad' : sev === 'attention' ? 'warn' : 'info';
+  return '<span class="tag ' + cls + '">' + esc(SEV_LABELS[sev] || sev) + '</span>';
+}
+
+function renderReconcile(j) {
+  const res = j.result;
+  const s = res.summary;
+  const terminal = res.terminal;
+  const head = '<div class="summary">终端 <b>' + esc(terminal.cn || '-') +
+    '</b> <span class="mono">' + shortFp(terminal.fingerprint) + '</span> · 核对开始 <b>' +
+    fmtT(res.scope.startedAt) + '</b> · 终端范围内尝试 ' +
+    (res.scope.terminalAttemptsInScope == null ? '—' : res.scope.terminalAttemptsInScope) +
+    ' 条 · 接收端范围内已收尾 ' + (res.scope.serverUploadsInScope == null ? '—' : res.scope.serverUploadsInScope) +
+    ' 条 · 一致 <span class="ok">' + s.matched + '</span> · 差异 <span class="' + (s.differences ? 'bad' : 'ok') + '">' +
+    s.differences + '</span></div>';
+
+  if (!s.complete) {
+    return '<div class="detail" style="border-color:#fca5a5;background:#fef2f2"><b>未核完</b>：' +
+      (res.unreadable || []).map((u) => esc(u.side) + ' — ' + esc(u.error)).join('；') +
+      '。本次结果不作为“无差异”的依据。</div>' + head;
+  }
+
+  const diffs = (res.differences || []).length
+    ? '<table><tr><th>上传号</th><th>差异类别</th><th>说明</th><th>终端状态</th><th>接收端状态</th></tr>' +
+      res.differences.map((d) => {
+        const term = d.terminal
+          ? esc(d.terminal.status) + (d.terminal.receiptReceived ? ' / 已收到回执' : ' / 未收到回执')
+          : '无记录';
+        const srv = d.server
+          ? esc(d.server.status) + (d.server.receiptId ? ' / ' + short(d.server.receiptId) : ' / 无回执')
+          : '查无';
+        return '<tr>' +
+          '<td class="mono" title="' + esc(d.uploadId) + '">' + short(d.uploadId) + '</td>' +
+          '<td>' + sevTag('error') + ' ' + esc(KIND_LABELS[d.result] || d.result) + '</td>' +
+          '<td>' + esc(d.message) + '</td>' +
+          '<td>' + term + '</td>' +
+          '<td>' + srv + '</td>' +
+        '</tr>';
+      }).join('') + '</table>'
+    : '<div class="empty">本次范围内未发现差异。</div>';
+
+  const others = (res.rows || []).filter((r) => r.result !== 'match' && r.severity !== 'error');
+  const otherBlock = others.length
+    ? '<div class="detail"><b>其他提示（不计入差异）</b><table><tr><th>上传号</th><th>情况</th><th>说明</th></tr>' +
+      others.map((r) => '<tr><td class="mono">' + short(r.uploadId) + '</td><td>' + esc(KIND_LABELS[r.result] || r.result) +
+        '</td><td>' + esc(r.message) + '</td></tr>').join('') + '</table></div>'
+    : '';
+
+  return head + diffs + otherBlock;
+}
+
+function renderReconHistory(list) {
+  if (!list || !list.length) { $('reconHistory').innerHTML = ''; return; }
+  $('reconHistory').innerHTML = '<div class="meta">最近核对记录（服务端只存结果摘要）：</div><table><tr><th>时间</th><th>终端</th><th>结果</th><th>差异</th></tr>' +
+    list.slice(0, 5).map((r) => '<tr><td>' + fmtT(r.createdAt) + '</td><td>' + esc(r.result.terminal.cn || '-') +
+      '</td><td>' + (r.result.summary.complete ? (r.result.summary.differences ? '<span class="tag bad">有差异</span>' : '<span class="tag ok">无差异</span>') : '<span class="tag warn">未核完</span>') +
+      '</td><td>' + (r.result.summary.complete ? r.result.summary.differences : '—') + '</td></tr>').join('') + '</table>';
+}
+
+function renderCertOptions(list) {
+  const sel = $('reconTarget');
+  const cur = sel.value;
+  const seen = new Set();
+  sel.innerHTML = '<option value="">请选择终端证书</option>' + list.map((c) => {
+    if (seen.has(c.fingerprint)) return '';
+    seen.add(c.fingerprint);
+    const label = (c.cn || shortFp(c.fingerprint)) + '（' + shortFp(c.fingerprint) + '）' +
+      (c.ledgerPresent === false ? ' · 无账本' : c.ledgerReadable === false ? ' · 账本不可读' : '');
+    return '<option value="' + esc(c.fingerprint) + '">' + esc(label) + '</option>';
+  }).join('');
+  if (cur && seen.has(cur)) sel.value = cur;
 }
 
 function renderCerts(list) {
@@ -164,10 +300,12 @@ async function refresh() {
   try {
     const r = await fetch('/api/state');
     const s = await r.json();
+    renderCertOptions(s.terminals || []);
     $('certs').innerHTML = renderCerts(s.knownCerts);
     $('revocations').innerHTML = renderRevocations(s.revocations);
     $('pending').innerHTML = renderPending(s.pendingUploads);
     $('recent').innerHTML = renderRecent(s.recentUploads);
+    renderReconHistory(s.reconciliations);
     $('clock').textContent = '页面刷新于 ' + new Date().toLocaleTimeString('zh-CN', { hour12: false });
   } catch (e) {
     $('clock').textContent = '状态获取失败：' + e.message;

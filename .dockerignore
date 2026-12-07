@@ -1,5 +1,7 @@
 .git
 certs
 data
+terminal-ledger
+test-ledger
 node_modules
 *.log

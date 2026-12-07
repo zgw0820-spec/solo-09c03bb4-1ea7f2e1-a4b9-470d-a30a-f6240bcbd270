@@ -26,12 +26,15 @@ services:
       SERVER_CERT_FILE: /certs/server.crt
       SERVER_KEY_FILE: /certs/server.key
       DATA_FILE: /data/state.json
+      # 终端账本所在目录（各终端容器把同一命名卷挂到这里，按证书指纹分文件）
+      TERMINAL_LEDGER_DIR: /ledger
     ports:
       - "8443:8443"   # 双向 TLS 接收端
       - "8080:8080"   # 网管网页
     volumes:
       - ./certs:/certs:ro
       - server-data:/data
+      - terminal-ledger:/ledger
     depends_on:
       certgen:
         condition: service_completed_successfully
@@ -53,11 +56,15 @@ services:
       KEY_FILE: /certs/terminal-a.key
       CA_FILE: /certs/ca.crt
       INTERVAL_MS: "3000"
+      TERMINAL_LEDGER_DIR: /ledger
     volumes:
       - ./certs:/certs:ro
+      - terminal-ledger:/ledger
     depends_on:
       server:
         condition: service_healthy
+    # 停用后新上传被拒属预期行为；容器照常运行以便演示“重启后补记中断”
+    restart: unless-stopped
 
   terminal-b:
     build: .
@@ -70,11 +77,14 @@ services:
       KEY_FILE: /certs/terminal-b.key
       CA_FILE: /certs/ca.crt
       INTERVAL_MS: "4000"
+      TERMINAL_LEDGER_DIR: /ledger
     volumes:
       - ./certs:/certs:ro
+      - terminal-ledger:/ledger
     depends_on:
       server:
         condition: service_healthy
+    restart: unless-stopped
 
   selftest:
     build: .
@@ -91,5 +101,55 @@ services:
       server:
         condition: service_healthy
 
+  # 对账自测：使用独立的 terminal-test 证书；账本按证书指纹分文件，
+  # 与样例终端共用 terminal-ledger 卷但互不覆盖。
+  reconcile-selftest:
+    build: .
+    image: mtls-demo-app
+    profiles: ["test"]
+    command: ["node", "test/reconcile-scenario.js"]
+    environment:
+      SERVER_URL: https://server:8443
+      ADMIN_URL: http://server:8080
+      CERT_DIR: /certs
+      TERMINAL_LEDGER_DIR: /ledger
+      TEST_CERT_NAME: terminal-test
+    volumes:
+      - ./certs:/certs:ro
+      - terminal-ledger:/ledger
+    depends_on:
+      server:
+        condition: service_healthy
+      gen-test-cert:
+        condition: service_completed_successfully
+
+  # 为对账自测生成独立的 terminal-test 客户端证书（不动样例终端证书）。
+  gen-test-cert:
+    build: .
+    image: mtls-demo-app
+    profiles: ["test"]
+    command:
+      - bash
+      - -c
+      - |
+        set -euo pipefail
+        if [[ -f /certs/terminal-test.crt && -f /certs/terminal-test.key ]]; then
+          echo "[certgen] terminal-test 已存在，跳过"; exit 0
+        fi
+        mkdir -p /tmp/ext
+        printf 'basicConstraints=CA:FALSE\nkeyUsage=digitalSignature,keyEncipherment\nextendedKeyUsage=clientAuth\n' > /tmp/ext/e.cnf
+        openssl genrsa -out /certs/terminal-test.key 2048 2>/dev/null
+        openssl req -new -key /certs/terminal-test.key -out /tmp/ext/terminal-test.csr -subj "/O=Inspection Demo/CN=terminal-test"
+        openssl x509 -req -in /tmp/ext/terminal-test.csr -CA /certs/ca.crt -CAkey /certs/ca.key \
+          -CAcreateserial -out /certs/terminal-test.crt -days 825 -sha256 -extfile /tmp/ext/e.cnf
+        rm -rf /tmp/ext
+        echo "[certgen] terminal-test 完成"
+    volumes:
+      - ./certs:/certs
+    depends_on:
+      certgen:
+        condition: service_completed_successfully
+
 volumes:
   server-data:
+  terminal-ledger:

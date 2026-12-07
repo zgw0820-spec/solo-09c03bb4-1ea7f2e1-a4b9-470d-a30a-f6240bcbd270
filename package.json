@@ -8,7 +8,8 @@
     "start": "node server/src/server.js",
     "terminal:a": "TERMINAL_NAME=terminal-a node terminal/terminal.js",
     "terminal:b": "TERMINAL_NAME=terminal-b node terminal/terminal.js",
-    "test": "bash test/run-local.sh"
+    "test": "bash test/run-local.sh",
+    "test:reconcile": "bash test/run-reconcile-local.sh"
   },
   "engines": {
     "node": ">=20"
